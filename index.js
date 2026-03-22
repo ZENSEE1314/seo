@@ -156,6 +156,7 @@ async function runDaily() {
     const searchUrl = `https://s.jina.ai/http://www.google.com/search?q=${q}`;
     try {
       const snippet = await fetchWithJina(searchUrl);
+      const ENABLE_TELEGRAM_POLLING = (process.env.ENABLE_TELEGRAM_POLLING || 'false').toLowerCase() === 'true';
       rankSignals.push({ keyword: kw, signal: String(snippet).slice(0, 600) });
     } catch (e) {
       rankSignals.push({ keyword: kw, error: String(e.message || e) });
