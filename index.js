@@ -248,8 +248,12 @@ app.post('/run-weekly', requireAuth, async (req, res) => {
   }
 });
 
-// Telegram polling bot
-if (TELEGRAM_BOT_TOKEN && TARGET_CHAT_ID) {
+// Telegram bot (avoid multiple pollers)
+// Render may run multiple instances; polling causes ETELEGRAM 409 conflicts.
+// We'll only start polling when explicitly enabled.
+const ENABLE_TELEGRAM_POLLING = (process.env.ENABLE_TELEGRAM_POLLING || 'false').toLowerCase() === 'true';
+
+if (TELEGRAM_BOT_TOKEN && TARGET_CHAT_ID && ENABLE_TELEGRAM_POLLING) {
   const bot = new TelegramBot(TELEGRAM_BOT_TOKEN, { polling: true });
 
   bot.on('message', async (msg) => {
