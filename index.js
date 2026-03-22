@@ -210,19 +210,26 @@ app.post('/trigger-daily', requireAuth, async (req, res) => {
     const output = await runDaily();
     lastRun = { at: new Date().toISOString(), routine: 'daily', ok: output.ok, output };
 
-    // Telegram alert for critical ranking drop or crawl error:
-    // For now, we alert when GSC Pulse finds >0 CTR drops > 15%.
+    // Telegram daily summary
     if (TELEGRAM_BOT_TOKEN && TARGET_CHAT_ID) {
-      const drops = output.gscPulse?.drops || [];
+      const gsc = output.gscPulse || {};
+      const drops = gsc.drops || [];
+      const dateToday = gsc.dateToday || 'n/a';
+      const dateYesterday = gsc.dateYesterday || 'n/a';
+
+      let msg = `📈 Daily SEO summary — ${DOMAIN}\nGSC Pulse: ${dateYesterday} → ${dateToday}`;
+      msg += `\nPages with CTR drop > 15%: ${drops.length}`;
+
       if (drops.length > 0) {
         const top = drops[0];
-        const msg = `🚨 GSC Pulse: ${drops.length} page(s) CTR dropped > 15%\nTop: ${top.page}\nCTR yesterday: ${(top.ctrYesterday * 100).toFixed(2)}% → today: ${(top.ctrToday * 100).toFixed(2)}%`;
-        const bot = new TelegramBot(TELEGRAM_BOT_TOKEN);
-        await bot.sendMessage(TARGET_CHAT_ID, msg);
-      } else {
-        const bot = new TelegramBot(TELEGRAM_BOT_TOKEN);
-        await bot.sendMessage(TARGET_CHAT_ID, `✅ Daily SEO done for ${DOMAIN}. No CTR drops >15% detected.`);
+        msg += `\nTop drop: ${top.page}`;
+        if (typeof top.ctrYesterday === 'number' && typeof top.ctrToday === 'number') {
+          msg += `\nCTR: ${(top.ctrYesterday * 100).toFixed(2)}% → ${(top.ctrToday * 100).toFixed(2)}%`;
+        }
       }
+
+      const bot = new TelegramBot(TELEGRAM_BOT_TOKEN);
+      await bot.sendMessage(TARGET_CHAT_ID, msg);
     }
 
     res.json({ ok: true, output });
