@@ -149,18 +149,53 @@ async function getGscCtrByDay() {
 }
 
 async function runDaily() {
-  // Rank + technical checks via jina.ai
+  // Rank & visibility (best-effort heuristic)
+  // We fetch SERP HTML via jina.ai and estimate visibility + first appearance of the domain.
   const rankSignals = [];
+  const targetDomain = 'rebornwave.group';
+
   for (const kw of MONEY_KEYWORDS.slice(0, 5)) {
-    const q = encodeURIComponent(`${kw} site:rebornwave.group`);
-    const searchUrl = `https://s.jina.ai/http://www.google.com/search?q=${q}`;
+    const q = encodeURIComponent(`${kw} site:${targetDomain}`);
+    const primary = `https://s.jina.ai/http://www.google.com/search?q=${q}`;
+    const fallback = `https://r.jina.ai/http://www.google.com/search?q=${q}`;
+
+    let html = null;
+    let used = null;
+
     try {
-      const snippet = await fetchWithJina(searchUrl);
-      const ENABLE_TELEGRAM_POLLING = (process.env.ENABLE_TELEGRAM_POLLING || 'false').toLowerCase() === 'true';
-      rankSignals.push({ keyword: kw, signal: String(snippet).slice(0, 600) });
-    } catch (e) {
-      rankSignals.push({ keyword: kw, error: String(e.message || e) });
+      html = await fetchWithJina(primary);
+      used = 's.jina.ai';
+    } catch (e1) {
+      try {
+        html = await fetchWithJina(fallback);
+        used = 'r.jina.ai';
+      } catch (e2) {
+        rankSignals.push({
+          keyword: kw,
+          visibility: 'unknown',
+          matches: 0,
+          heuristicFirstIndex: -1,
+          source: 'none',
+          error: `rank fetch failed: ${String(e1.message || e1)} / fallback: ${String(e2.message || e2)}`,
+        });
+        continue;
+      }
     }
+
+    const text = String(html);
+    const matches = [...text.matchAll(new RegExp(targetDomain.replace('.', '\\.').replace('-', '\\-'), 'g'))];
+    const count = matches.length;
+    const firstPos = count ? text.indexOf(targetDomain) : -1;
+
+    const visibility = count > 0 ? 'visible' : 'not_visible';
+
+    rankSignals.push({
+      keyword: kw,
+      visibility,
+      matches: count,
+      heuristicFirstIndex: firstPos,
+      source: used,
+    });
   }
 
   // Technical homepage proxy
