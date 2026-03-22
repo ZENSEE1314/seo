@@ -1,0 +1,286 @@
+const express = require('express');
+const axios = require('axios');
+const TelegramBot = require('node-telegram-bot-api');
+const { google } = require('googleapis');
+
+const app = express();
+app.use(express.json({ limit: '2mb' }));
+
+const PORT = process.env.PORT || 10000;
+const TRIGGER_SECRET = process.env.TRIGGER_SECRET || 'change-me';
+
+const TARGET_CHAT_ID = process.env.TELEGRAM_CHAT_ID; // string
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+
+// GSC config
+const GSC_PROPERTY = process.env.GSC_PROPERTY || 'sc-domain:rebornwave.group';
+const MONEY_KEYWORDS = (process.env.MONEY_KEYWORDS || 'reborn,KTV,Restaurant,blind box,game')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+
+const DOMAIN = (process.env.DOMAIN || 'https://rebornwave.group').replace(/\/$/, '');
+
+function requireAuth(req, res, next) {
+  const provided = req.header('X-TRIGGER-SECRET');
+  if (!provided || provided !== TRIGGER_SECRET) {
+    return res.status(401).json({ ok: false, error: 'unauthorized' });
+  }
+  next();
+}
+
+async function fetchWithJina(url) {
+  const res = await axios.get(url, { timeout: 30000 });
+  return res.data;
+}
+
+function getServiceAccount() {
+  // You set env var GSC_SERVICE_ACCOUNT_JSON to RAW JSON text
+  // Example: {"type":"service_account",...}
+  const raw = process.env.GSC_SERVICE_ACCOUNT_JSON;
+  if (!raw) throw new Error('Missing env var: GSC_SERVICE_ACCOUNT_JSON');
+  return JSON.parse(raw);
+}
+
+async function getGscCtrByDay() {
+  // CTR calculation: clicks / impressions
+  // We'll fetch last 2 days for the whole property. Then detect CTR drop > 15%.
+  const sa = getServiceAccount();
+
+  const jwt = new google.auth.JWT({
+    email: sa.client_email,
+    key: sa.private_key,
+    scopes: ['https://www.googleapis.com/auth/webmasters.readonly'],
+  });
+
+  const searchconsole = google.searchconsole({ version: 'v1', auth: jwt });
+
+  const now = new Date();
+  // Use dates in YYYY-MM-DD for the last 2 full days (yesterday and day before)
+  const toYMD = (d) => d.toISOString().slice(0, 10);
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const dayBefore = new Date(now);
+  dayBefore.setDate(now.getDate() - 2);
+
+  const dateStart = toYMD(dayBefore);
+  const dateEnd = toYMD(yesterday);
+
+  const res = await searchconsole.searchanalytics.query({
+    siteUrl: GSC_PROPERTY,
+    requestBody: {
+      startDate: dateStart,
+      endDate: dateEnd,
+      dimensions: ['page'],
+      rowLimit: 25000,
+      // We'll request both CTR and its components. We'll compute ctr from clicks/impressions.
+    },
+  });
+
+  const rows = res.data.rows || [];
+
+  // rows include: { keys: ['page-url'], clicks, impressions, ctr, position }
+  // But we requested start/end spanning 2 days; Search Console aggregates across span.
+  // For true day-over-day, we need per-day dimension.
+  // We'll re-query with dimensions ['page','date'] to split by day.
+  const res2 = await searchconsole.searchanalytics.query({
+    siteUrl: GSC_PROPERTY,
+    requestBody: {
+      startDate: dateStart,
+      endDate: dateEnd,
+      dimensions: ['page', 'date'],
+      rowLimit: 25000,
+    },
+  });
+
+  const rows2 = res2.data.rows || [];
+
+  // Build map: page -> { yesterday:{impr,clicks}, dayBefore:{...} }
+  const map = new Map();
+
+  for (const r of rows2) {
+    const [page, date] = r.keys;
+    const key = page;
+    if (!map.has(key)) {
+      map.set(key, { page: key, byDate: {} });
+    }
+    map.get(key).byDate[date] = {
+      impressions: r.impressions || 0,
+      clicks: r.clicks || 0,
+      ctr: (r.impressions ? (r.clicks / r.impressions) : 0),
+      position: r.position || null
+    };
+  }
+
+  const y = toYMD(yesterday);
+  const b = toYMD(dayBefore);
+
+  const drops = [];
+  for (const [, v] of map.entries()) {
+    const yd = v.byDate[y];
+    const bd = v.byDate[b];
+    if (!yd || !bd) continue;
+
+    // Drop rule based on CTR day-over-day
+    const ctrToday = yd.impressions ? (yd.clicks / yd.impressions) : 0;
+    const ctrYesterday = bd.impressions ? (bd.clicks / bd.impressions) : 0;
+
+    if (ctrYesterday > 0) {
+      const dropRatio = (ctrToday - ctrYesterday) / ctrYesterday;
+      if (dropRatio < -0.15) {
+        drops.push({
+          page: v.page,
+          ctrToday,
+          ctrYesterday,
+          dropRatio,
+          impressionsToday: yd.impressions,
+          impressionsYesterday: bd.impressions,
+        });
+      }
+    } else {
+      // If yesterday CTR is 0, we can't compute a meaningful dropRatio.
+      // You may want an alternative rule. For now, skip.
+    }
+  }
+
+  // sort by most negative dropRatio
+  drops.sort((a, b) => a.dropRatio - b.dropRatio);
+  return { ok: true, dateToday: y, dateYesterday: b, drops };
+}
+
+async function runDaily() {
+  // Rank + technical checks via jina.ai
+  const rankSignals = [];
+  for (const kw of MONEY_KEYWORDS.slice(0, 5)) {
+    const q = encodeURIComponent(`${kw} site:rebornwave.group`);
+    const searchUrl = `https://s.jina.ai/http://www.google.com/search?q=${q}`;
+    try {
+      const snippet = await fetchWithJina(searchUrl);
+      rankSignals.push({ keyword: kw, signal: String(snippet).slice(0, 600) });
+    } catch (e) {
+      rankSignals.push({ keyword: kw, error: String(e.message || e) });
+    }
+  }
+
+  // Technical homepage proxy
+  let tech = '';
+  try {
+    tech = await fetchWithJina(`https://r.jina.ai/${DOMAIN}/`);
+  } catch (e) {
+    tech = `Error fetching homepage: ${String(e.message || e)}`;
+  }
+
+  // GSC Pulse
+  let gscPulse;
+  try {
+    gscPulse = await getGscCtrByDay();
+  } catch (e) {
+    gscPulse = { status: 'ERROR', error: String(e.stack || e) };
+  }
+
+  return {
+    ok: true,
+    routine: 'daily',
+    domain: DOMAIN,
+    keywords: MONEY_KEYWORDS,
+    rankSignals,
+    technical: String(tech).slice(0, 2500),
+    gscPulse,
+  };
+}
+
+async function runWeekly() {
+  // Best-effort scaffold. You can expand later.
+  return {
+    ok: true,
+    routine: 'weekly',
+    note: 'weekly scaffold (competitor/PAA/link audit not implemented in scaffold yet)'
+  };
+}
+
+let lastRun = { at: null, routine: null, ok: false, output: null };
+
+app.get('/status', (req, res) => {
+  res.json({ ok: true, lastRun });
+});
+
+app.post('/trigger-daily', requireAuth, async (req, res) => {
+  try {
+    const output = await runDaily();
+    lastRun = { at: new Date().toISOString(), routine: 'daily', ok: output.ok, output };
+
+    // Telegram alert for critical ranking drop or crawl error:
+    // For now, we alert when GSC Pulse finds >0 CTR drops > 15%.
+    if (TELEGRAM_BOT_TOKEN && TARGET_CHAT_ID) {
+      const drops = output.gscPulse?.drops || [];
+      if (drops.length > 0) {
+        const top = drops[0];
+        const msg = `🚨 GSC Pulse: ${drops.length} page(s) CTR dropped > 15%\nTop: ${top.page}\nCTR yesterday: ${(top.ctrYesterday * 100).toFixed(2)}% → today: ${(top.ctrToday * 100).toFixed(2)}%`;
+        const bot = new TelegramBot(TELEGRAM_BOT_TOKEN);
+        await bot.sendMessage(TARGET_CHAT_ID, msg);
+      } else {
+        const bot = new TelegramBot(TELEGRAM_BOT_TOKEN);
+        await bot.sendMessage(TARGET_CHAT_ID, `✅ Daily SEO done for ${DOMAIN}. No CTR drops >15% detected.`);
+      }
+    }
+
+    res.json({ ok: true, output });
+  } catch (e) {
+    lastRun = { at: new Date().toISOString(), routine: 'daily', ok: false, output: String(e.stack || e) };
+    res.status(500).json({ ok: false, error: String(e.stack || e) });
+  }
+});
+
+app.post('/run-weekly', requireAuth, async (req, res) => {
+  try {
+    const output = await runWeekly();
+    lastRun = { at: new Date().toISOString(), routine: 'weekly', ok: output.ok, output };
+
+    if (TELEGRAM_BOT_TOKEN && TARGET_CHAT_ID) {
+      const bot = new TelegramBot(TELEGRAM_BOT_TOKEN);
+      await bot.sendMessage(TARGET_CHAT_ID, `📊 Weekly SEO run completed (scaffold) for ${DOMAIN}.`);
+    }
+
+    res.json({ ok: true, output });
+  } catch (e) {
+    lastRun = { at: new Date().toISOString(), routine: 'weekly', ok: false, output: String(e.stack || e) };
+    res.status(500).json({ ok: false, error: String(e.stack || e) });
+  }
+});
+
+// Telegram polling bot
+if (TELEGRAM_BOT_TOKEN && TARGET_CHAT_ID) {
+  const bot = new TelegramBot(TELEGRAM_BOT_TOKEN, { polling: true });
+
+  bot.on('message', async (msg) => {
+    const chatId = String(msg.chat.id);
+    const text = String(msg.text || '').trim();
+    if (chatId !== String(TARGET_CHAT_ID)) return;
+
+    if (text === '/status') {
+      await bot.sendMessage(chatId, `Last run: ${lastRun.routine || 'none'} at ${lastRun.at || 'n/a'}; ok=${lastRun.ok}`);
+      return;
+    }
+
+    if (text === '/run_daily') {
+      await bot.sendMessage(chatId, 'Running /run_daily...');
+      const output = await runDaily();
+      lastRun = { at: new Date().toISOString(), routine: 'daily', ok: output.ok, output };
+      const drops = output.gscPulse?.drops || [];
+      await bot.sendMessage(chatId, `Daily SEO done. GSC Pulse drops>15%: ${drops.length}`);
+      return;
+    }
+
+    if (text === '/run_weekly') {
+      await bot.sendMessage(chatId, 'Running /run_weekly...');
+      const output = await runWeekly();
+      lastRun = { at: new Date().toISOString(), routine: 'weekly', ok: output.ok, output };
+      await bot.sendMessage(chatId, 'Weekly SEO done. (scaffold)');
+      return;
+    }
+  });
+}
+
+app.listen(PORT, () => {
+  console.log(`SEO service listening on ${PORT}`);
+});
