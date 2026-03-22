@@ -1,0 +1,99 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SEO Settings</title>
+  <style>
+    body{font-family:Arial,Helvetica,sans-serif;max-width:980px;margin:24px auto;padding:0 16px;}
+    table{width:100%;border-collapse:collapse;}
+    th,td{border:1px solid #ddd;padding:8px;vertical-align:top;}
+    input{width:100%;}
+    button{padding:8px 10px;}
+    .row-actions{white-space:nowrap;}
+    .muted{color:#666;font-size:13px;}
+  </style>
+</head>
+<body>
+  <h2>SEO Settings</h2>
+  <p class="muted">Add domains and keywords (comma-separated). Save replaces all existing config.</p>
+
+  <form id="cfgForm">
+    <table>
+      <thead>
+        <tr><th>Domain (https://...)</th><th>Keywords (comma-separated)</th><th class="row-actions">Actions</th></tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+
+    <div style="margin-top:12px;display:flex;gap:12px;align-items:center;">
+      <button type="button" onclick="addRow()">+ Add domain</button>
+      <button type="submit">Save</button>
+    </div>
+  </form>
+
+  <script>
+    function getSecretFromUrl(){
+      const p = new URLSearchParams(window.location.search);
+      return p.get('secret') || '';
+    }
+
+    function addRow(domain='', keywords=''){
+      const tbody = document.getElementById('rows');
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><input name="domain" value="${domain}" placeholder="https://example.com" /></td>
+        <td><input name="keywords" value="${keywords}" placeholder="kw1,kw2,kw3" /></td>
+        <td class="row-actions"><button type="button" onclick="this.closest('tr').remove()">Remove</button></td>
+      `;
+      tbody.appendChild(tr);
+    }
+
+    async function loadCurrent(){
+      // Load current config so the UI is prefilled. Server can accept query secret.
+      const secret = getSecretFromUrl();
+      const url = '/settings/current' + (secret ? ('?secret=' + encodeURIComponent(secret)) : '');
+      const res = await fetch(url);
+      const data = await res.json();
+      const domains = (data && data.domains) ? data.domains : [];
+      if(domains.length===0){
+        addRow('https://rebornwave.group','reborn,KTV,Restaurant,blind box,game');
+      } else {
+        for(const d of domains){
+          addRow(d.domain || '', (d.keywords || []).join(','));
+        }
+      }
+    }
+
+    document.getElementById('cfgForm').addEventListener('submit', async (e)=>{
+      e.preventDefault();
+      const rows = Array.from(document.querySelectorAll('#rows tr'));
+      const domains = rows.map(tr => {
+        const domain = tr.querySelector('input[name="domain"]').value.trim();
+        const keywords = tr.querySelector('input[name="keywords"]').value
+          .split(',')
+          .map(s=>s.trim())
+          .filter(Boolean);
+        return { domain, keywords };
+      }).filter(x=>x.domain);
+
+      const secret = getSecretFromUrl();
+      const res = await fetch('/settings/config' + (secret ? ('?secret=' + encodeURIComponent(secret)) : ''), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ domains }),
+      });
+
+      if(!res.ok){
+        const t = await res.text();
+        alert('Save failed: '+t);
+        return;
+      }
+      alert('Saved!');
+      window.location.reload();
+    });
+
+    loadCurrent();
+  </script>
+</body>
+</html>

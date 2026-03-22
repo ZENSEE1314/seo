@@ -1,0 +1,1 @@
+// optional static JS placeholder (not used)
