@@ -24,7 +24,7 @@ const MONEY_KEYWORDS = (process.env.MONEY_KEYWORDS || 'reborn,KTV,Restaurant,bli
 const DOMAIN = (process.env.DOMAIN || 'https://rebornwave.group').replace(/\/$/, '');
 
 function requireAuth(req, res, next) {
-  const provided = req.header('X-TRIGGER-SECRET');
+  const provided = req.header('X-TRIGGER-SECRET') || req.query.secret;
   if (!provided || provided !== TRIGGER_SECRET) {
     return res.status(401).json({ ok: false, error: 'unauthorized' });
   }
@@ -146,6 +146,64 @@ async function getGscCtrByDay() {
   }
 
   // sort by most negative dropRatio
+  drops.sort((a, b) => a.dropRatio - b.dropRatio);
+  return { ok: true, dateToday: y, dateYesterday: b, drops };
+}
+
+function deriveGscProperty(domainUrl) {
+  try {
+    const u = new URL(domainUrl);
+    return 'sc-domain:' + u.hostname;
+  } catch (e) {
+    return 'sc-domain:rebornwave.group';
+  }
+}
+
+async function getGscCtrByDayForProperty(gscProperty) {
+  const sa = getServiceAccount();
+  const jwt = new google.auth.JWT({
+    email: sa.client_email,
+    key: sa.private_key,
+    scopes: ['https://www.googleapis.com/auth/webmasters.readonly'],
+  });
+  const searchconsole = google.searchconsole({ version: 'v1', auth: jwt });
+  const now = new Date();
+  const toYMD = (d) => d.toISOString().slice(0, 10);
+  const yesterday = new Date(now); yesterday.setDate(now.getDate() - 1);
+  const dayBefore = new Date(now); dayBefore.setDate(now.getDate() - 2);
+  const dateStart = toYMD(dayBefore);
+  const dateEnd = toYMD(yesterday);
+  const res2 = await searchconsole.searchanalytics.query({
+    siteUrl: gscProperty,
+    requestBody: { startDate: dateStart, endDate: dateEnd, dimensions: ['page', 'date'], rowLimit: 25000 },
+  });
+  const rows2 = res2.data.rows || [];
+  const map = new Map();
+  for (const r of rows2) {
+    const [page, date] = r.keys;
+    if (!map.has(page)) map.set(page, { page, byDate: {} });
+    map.get(page).byDate[date] = {
+      impressions: r.impressions || 0,
+      clicks: r.clicks || 0,
+      ctr: r.impressions ? r.clicks / r.impressions : 0,
+    };
+  }
+  const y = toYMD(yesterday);
+  const b = toYMD(dayBefore);
+  const drops = [];
+  for (const [, v] of map.entries()) {
+    const yd = v.byDate[y];
+    const bd = v.byDate[b];
+    if (!yd || !bd) continue;
+    const ctrToday = yd.impressions ? yd.clicks / yd.impressions : yd.ctr;
+    const ctrYesterday = bd.impressions ? bd.clicks / bd.impressions : bd.ctr;
+    if (ctrYesterday > 0) {
+      const dropRatio = (ctrToday - ctrYesterday) / ctrYesterday;
+      if (dropRatio < -0.15) {
+        drops.push({ page: v.page, ctrToday, ctrYesterday, dropRatio, impressionsToday: yd.impressions, impressionsYesterday: bd.impressions });
+      }
+    }
+  }
   drops.sort((a, b) => a.dropRatio - b.dropRatio);
   return { ok: true, dateToday: y, dateYesterday: b, drops };
 }
