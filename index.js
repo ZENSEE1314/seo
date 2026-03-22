@@ -263,6 +263,14 @@ app.post('/trigger-daily', requireAuth, async (req, res) => {
         }
       }
 
+      const rankSignals = output.rankSignals || [];
+      if (rankSignals.length > 0) {
+        msg += `\n\n🔎 Rank/Visibility (best-effort worldwide):`;
+        for (const r of rankSignals) {
+          msg += `\n- ${r.keyword}: ${r.visibility} (matches=${r.matches}, firstIdx=${r.heuristicFirstIndex}, src=${r.source})`;
+        }
+      }
+
       const bot = new TelegramBot(TELEGRAM_BOT_TOKEN);
       await bot.sendMessage(TARGET_CHAT_ID, msg);
     }
