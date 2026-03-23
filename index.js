@@ -231,37 +231,60 @@ function readDiskConfig() {
   }
 }
 
+// ── Multi-source rank fetcher (jina.ai removed — blocked) ────
+async function fetchRankDDG(keyword, domain) {
+  try {
+    const q   = encodeURIComponent(`${keyword} site:${domain}`);
+    const url = `https://html.duckduckgo.com/html/?q=${q}`;
+    const res = await axios.get(url, {
+      timeout: 20000,
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SEOBot/1.0)', Accept: 'text/html' },
+    });
+    const html  = String(res.data);
+    const links = [...html.matchAll(/class="result__url"[^>]*>([^<]+)</g)].map(m => m[1].trim());
+    const pos   = links.findIndex(l => l.includes(domain));
+    const found = html.includes(domain);
+    return { source: 'DuckDuckGo', rank: pos >= 0 ? pos + 1 : (found ? 1 : null) };
+  } catch { return null; }
+}
+
+async function fetchRankBing(keyword, domain) {
+  try {
+    const q   = encodeURIComponent(`${keyword} site:${domain}`);
+    const url = `https://www.bing.com/search?q=${q}&count=20`;
+    const res = await axios.get(url, {
+      timeout: 20000,
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SEOBot/1.0)' },
+    });
+    const html  = String(res.data);
+    const links = [...html.matchAll(/href="(https?:\/\/[^"]+)"/g)]
+      .map(m => m[1]).filter(l => !l.includes('bing.com'));
+    const pos   = links.findIndex(l => l.includes(domain));
+    const found = html.toLowerCase().includes(domain.toLowerCase());
+    return { source: 'Bing', rank: pos >= 0 ? pos + 1 : (found ? 1 : null) };
+  } catch { return null; }
+}
+
 async function getRankSignalsForDomain(domainUrl, keywords) {
   const rankSignals = [];
   const targetDomain = new URL(domainUrl).hostname;
 
   for (const kw of (keywords || []).slice(0, 5)) {
-    const q = encodeURIComponent(`${kw} site:${targetDomain}`);
-    const primary = `https://s.jina.ai/http://www.google.com/search?q=${q}`;
-    const fallback = `https://r.jina.ai/http://www.google.com/search?q=${q}`;
+    // Try DuckDuckGo first, then Bing as fallback
+    let result = await fetchRankDDG(kw, targetDomain);
+    if (!result) result = await fetchRankBing(kw, targetDomain);
 
-    let html = null;
-    let used = null;
-
-    try {
-      html = await fetchWithJina(primary);
-      used = 's.jina.ai';
-    } catch (e1) {
-      try {
-        html = await fetchWithJina(fallback);
-        used = 'r.jina.ai';
-      } catch (e2) {
-        rankSignals.push({ keyword: kw, visibility: 'unknown', matches: 0, heuristicFirstIndex: -1, source: 'none', error: `rank fetch failed` });
-        continue;
-      }
+    if (!result) {
+      rankSignals.push({ keyword: kw, visibility: 'unknown', rank: null, source: 'none', error: 'all sources failed' });
+    } else {
+      rankSignals.push({
+        keyword:    kw,
+        visibility: result.rank ? 'visible' : 'not_visible',
+        rank:       result.rank,
+        source:     result.source,
+      });
     }
-
-    const text = String(html);
-    const matches = [...text.matchAll(new RegExp(targetDomain.replace('.', '\\.'), 'g'))];
-    const count = matches.length;
-    const firstPos = count ? text.indexOf(targetDomain) : -1;
-
-    rankSignals.push({ keyword: kw, visibility: count > 0 ? 'visible' : 'not_visible', matches: count, heuristicFirstIndex: firstPos, source: used });
+    await new Promise(r => setTimeout(r, 800));
   }
 
   return rankSignals;
@@ -335,22 +358,32 @@ app.post('/trigger-daily', requireAuth, async (req, res) => {
       const dateToday = gsc.dateToday || 'n/a';
       const dateYesterday = gsc.dateYesterday || 'n/a';
 
-      let msg = `📈 Daily SEO summary — ${DOMAIN}\nGSC Pulse: ${dateYesterday} → ${dateToday}`;
-      msg += `\nPages with CTR drop > 15%: ${drops.length}`;
+      // Build message for all domains
+      const allResults = output.results || [];
+      let msg = `📈 Daily SEO Report — ${new Date().toDateString()}\n`;
 
-      if (drops.length > 0) {
-        const top = drops[0];
-        msg += `\nTop drop: ${top.page}`;
-        if (typeof top.ctrYesterday === 'number' && typeof top.ctrToday === 'number') {
-          msg += `\nCTR: ${(top.ctrYesterday * 100).toFixed(2)}% → ${(top.ctrToday * 100).toFixed(2)}%`;
+      for (const dr of allResults) {
+        const domainLabel = (dr.domain || '').replace(/^https?:\/\//, '');
+        const gsc   = dr.gscPulse || {};
+        const gdrops = Array.isArray(gsc.drops) ? gsc.drops : [];
+        msg += `\n━━━━━━━━━━━━━━\n🌐 ${domainLabel}\n`;
+        if (gsc.ok) {
+          msg += `GSC: ${gsc.dateYesterday} → ${gsc.dateToday} | CTR drops: ${gdrops.length === 0 ? '✅ 0' : `⚠️ ${gdrops.length}`}\n`;
+          if (gdrops.length > 0) {
+            const top = gdrops[0];
+            msg += `  Drop: ${top.page}\n`;
+          }
+        } else {
+          msg += `GSC: ⚠️ ${gsc.error ? String(gsc.error).slice(0, 60) : 'error'}\n`;
         }
-      }
-
-      const rankSignals = output.rankSignals || [];
-      if (rankSignals.length > 0) {
-        msg += `\n\n🔎 Rank/Visibility (best-effort worldwide):`;
-        for (const r of rankSignals) {
-          msg += `\n- ${r.keyword}: ${r.visibility} (matches=${r.matches}, firstIdx=${r.heuristicFirstIndex}, src=${r.source})`;
+        const rs = Array.isArray(dr.rankSignals) ? dr.rankSignals : [];
+        if (rs.length > 0) {
+          msg += `🔎 Rankings:\n`;
+          for (const r of rs) {
+            const flag = r.rank <= 3 ? ' 🏆' : r.rank <= 10 ? ' ✅' : r.rank <= 20 ? ' 🔵' : '';
+            const rankStr = r.rank ? `#${r.rank} (${r.source})${flag}` : `Not found (${r.source || 'unknown'})`;
+            msg += `  • "${r.keyword}": ${rankStr}\n`;
+          }
         }
       }
 
