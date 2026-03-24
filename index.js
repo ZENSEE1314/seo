@@ -4,6 +4,7 @@ const TelegramBot = require('node-telegram-bot-api');
 const { google } = require('googleapis');
 const fs = require('fs');
 const path = require('path');
+const { runDailyContentPost, getContentStatus } = require('./content-bot');
 
 const app = express();
 app.use(express.json({ limit: '2mb' }));
@@ -13,6 +14,10 @@ const TRIGGER_SECRET = process.env.TRIGGER_SECRET || 'change-me';
 
 const TARGET_CHAT_ID = process.env.TELEGRAM_CHAT_ID; // string
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+
+// Rebornwave SEO webhook integration
+const SEO_WEBHOOK_URL = (process.env.SEO_WEBHOOK_URL || 'https://rebornwave.group/api/seo/webhook').replace(/\/$/, '');
+const SEO_WEBHOOK_KEY = process.env.SEO_WEBHOOK_KEY || '';
 
 // GSC config
 const GSC_PROPERTY = process.env.GSC_PROPERTY || 'sc-domain:rebornwave.group';
@@ -231,37 +236,47 @@ function readDiskConfig() {
   }
 }
 
-// ── Multi-source rank fetcher (jina.ai removed — blocked) ────
+// ── Multi-source rank fetcher ────
+// Searches keyword WITHOUT site: filter — scans top results for domain position
 async function fetchRankDDG(keyword, domain) {
   try {
-    const q   = encodeURIComponent(`${keyword} site:${domain}`);
+    const q   = encodeURIComponent(keyword);
     const url = `https://html.duckduckgo.com/html/?q=${q}`;
     const res = await axios.get(url, {
       timeout: 20000,
-      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SEOBot/1.0)', Accept: 'text/html' },
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36', Accept: 'text/html' },
     });
     const html  = String(res.data);
+    // Extract result URLs from DuckDuckGo HTML
     const links = [...html.matchAll(/class="result__url"[^>]*>([^<]+)</g)].map(m => m[1].trim());
     const pos   = links.findIndex(l => l.includes(domain));
-    const found = html.includes(domain);
-    return { source: 'DuckDuckGo', rank: pos >= 0 ? pos + 1 : (found ? 1 : null) };
+    return { source: 'DuckDuckGo', rank: pos >= 0 ? pos + 1 : null };
   } catch { return null; }
 }
 
 async function fetchRankBing(keyword, domain) {
   try {
-    const q   = encodeURIComponent(`${keyword} site:${domain}`);
-    const url = `https://www.bing.com/search?q=${q}&count=20`;
-    const res = await axios.get(url, {
-      timeout: 20000,
-      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SEOBot/1.0)' },
-    });
-    const html  = String(res.data);
-    const links = [...html.matchAll(/href="(https?:\/\/[^"]+)"/g)]
-      .map(m => m[1]).filter(l => !l.includes('bing.com'));
-    const pos   = links.findIndex(l => l.includes(domain));
-    const found = html.toLowerCase().includes(domain.toLowerCase());
-    return { source: 'Bing', rank: pos >= 0 ? pos + 1 : (found ? 1 : null) };
+    // Fetch pages 1 and 2 (top 20 results)
+    const pages = [1, 11];
+    let globalPos = 0;
+    for (const first of pages) {
+      const q   = encodeURIComponent(keyword);
+      const url = `https://www.bing.com/search?q=${q}&first=${first}&count=10`;
+      const res = await axios.get(url, {
+        timeout: 20000,
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' },
+      });
+      const html  = String(res.data);
+      // Extract organic result links (cite tags contain clean domain)
+      const cites = [...html.matchAll(/<cite[^>]*>([^<]+)<\/cite>/g)].map(m => m[1].trim());
+      for (const cite of cites) {
+        globalPos++;
+        if (cite.toLowerCase().includes(domain.toLowerCase())) {
+          return { source: 'Bing', rank: globalPos };
+        }
+      }
+    }
+    return { source: 'Bing', rank: null };
   } catch { return null; }
 }
 
@@ -288,6 +303,36 @@ async function getRankSignalsForDomain(domainUrl, keywords) {
   }
 
   return rankSignals;
+}
+
+async function pushMetaToWebhook(domainUrl, rankSignals) {
+  if (!SEO_WEBHOOK_KEY) return; // skip if not configured
+
+  // Derive the path: for the homepage, use '/'
+  const path = '/';
+
+  // Build keywords string from visible ranked keywords
+  const visibleKws = (rankSignals || [])
+    .filter(r => r.visibility === 'visible')
+    .map(r => r.keyword);
+
+  if (visibleKws.length === 0) return; // nothing useful to push
+
+  const payload = {
+    path,
+    keywords: visibleKws.join(', '),
+    // title and description are omitted so the webhook does a partial update
+  };
+
+  try {
+    await axios.post(SEO_WEBHOOK_URL, payload, {
+      headers: { 'x-api-key': SEO_WEBHOOK_KEY, 'Content-Type': 'application/json' },
+      timeout: 15000,
+    });
+    console.log(`[webhook] Pushed meta for ${domainUrl} → ${SEO_WEBHOOK_URL}`);
+  } catch (e) {
+    console.error(`[webhook] Failed to push meta for ${domainUrl}: ${e.message}`);
+  }
 }
 
 async function runDaily() {
@@ -326,6 +371,9 @@ async function runDaily() {
       technical: String(tech).slice(0, 2500),
       gscPulse,
     });
+
+    // Push updated keywords to rebornwave.group SEO webhook
+    await pushMetaToWebhook(domainUrl, rankSignals);
   }
 
   return { ok: true, routine: 'daily', results };
@@ -353,11 +401,6 @@ app.post('/trigger-daily', requireAuth, async (req, res) => {
 
     // Telegram daily summary
     if (TELEGRAM_BOT_TOKEN && TARGET_CHAT_ID) {
-      const gsc = output.gscPulse || {};
-      const drops = gsc.drops || [];
-      const dateToday = gsc.dateToday || 'n/a';
-      const dateYesterday = gsc.dateYesterday || 'n/a';
-
       // Build message for all domains
       const allResults = output.results || [];
       let msg = `📈 Daily SEO Report — ${new Date().toDateString()}\n`;
@@ -380,7 +423,7 @@ app.post('/trigger-daily', requireAuth, async (req, res) => {
         if (rs.length > 0) {
           msg += `🔎 Rankings:\n`;
           for (const r of rs) {
-            const flag = r.rank <= 3 ? ' 🏆' : r.rank <= 10 ? ' ✅' : r.rank <= 20 ? ' 🔵' : '';
+            const flag = r.rank !== null && r.rank <= 3 ? ' 🏆' : r.rank !== null && r.rank <= 10 ? ' ✅' : r.rank !== null && r.rank <= 20 ? ' 🔵' : '';
             const rankStr = r.rank ? `#${r.rank} (${r.source})${flag}` : `Not found (${r.source || 'unknown'})`;
             msg += `  • "${r.keyword}": ${rankStr}\n`;
           }
@@ -491,8 +534,8 @@ if (TELEGRAM_BOT_TOKEN && TARGET_CHAT_ID && ENABLE_TELEGRAM_POLLING) {
       await bot.sendMessage(chatId, 'Running /run_daily...');
       const output = await runDaily();
       lastRun = { at: new Date().toISOString(), routine: 'daily', ok: output.ok, output };
-      const drops = output.gscPulse?.drops || [];
-      await bot.sendMessage(chatId, `Daily SEO done. GSC Pulse drops>15%: ${drops.length}`);
+      const totalDrops = (output.results || []).reduce((n, r) => n + (r.gscPulse?.drops?.length || 0), 0);
+      await bot.sendMessage(chatId, `Daily SEO done. GSC CTR drops >15%: ${totalDrops}`);
       return;
     }
 
@@ -505,6 +548,68 @@ if (TELEGRAM_BOT_TOKEN && TARGET_CHAT_ID && ENABLE_TELEGRAM_POLLING) {
     }
   });
 }
+
+// ── Content post routes ───────────────────────────────────────────────────────
+app.post('/trigger-content-post', requireAuth, async (req, res) => {
+  try {
+    const result = await runDailyContentPost();
+
+    // Send Telegram notification
+    if (TELEGRAM_BOT_TOKEN && TARGET_CHAT_ID) {
+      const bot = new TelegramBot(TELEGRAM_BOT_TOKEN);
+      if (result.ok) {
+        await bot.sendMessage(TARGET_CHAT_ID,
+          `✍️ Content posted!\n📌 r/${result.posted.subreddit}\n📝 ${result.posted.title}\n🔗 ${result.posted.url}\n\n📊 Remaining in pool: ${result.remaining}`
+        );
+      } else {
+        await bot.sendMessage(TARGET_CHAT_ID, `⚠️ Content post skipped: ${result.message}`);
+      }
+    }
+
+    res.json(result);
+  } catch (e) {
+    const msg = String(e.message || e);
+    if (TELEGRAM_BOT_TOKEN && TARGET_CHAT_ID) {
+      const bot = new TelegramBot(TELEGRAM_BOT_TOKEN);
+      await bot.sendMessage(TARGET_CHAT_ID, `❌ Content post error: ${msg.slice(0, 200)}`).catch(() => {});
+    }
+    res.status(500).json({ ok: false, error: msg });
+  }
+});
+
+app.get('/content-status', requireAuth, async (req, res) => {
+  try {
+    const status = await getContentStatus();
+    res.json(status);
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e.message) });
+  }
+});
+
+// ── Debug: test a single keyword rank so you can see raw results ──────────────
+app.get('/debug-rank', requireAuth, async (req, res) => {
+  const keyword = String(req.query.keyword || 'KTV Malaysia');
+  const domain  = String(req.query.domain  || 'rebornwave.group');
+
+  const ddgResult  = await fetchRankDDG(keyword, domain);
+  const bingResult = await fetchRankBing(keyword, domain);
+
+  // Also grab the raw DDG HTML snippet so we can see if it's being blocked
+  let ddgSnippet = '';
+  try {
+    const r = await axios.get(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(keyword)}`, {
+      timeout: 20000,
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36', Accept: 'text/html' },
+    });
+    const html = String(r.data);
+    const links = [...html.matchAll(/class="result__url"[^>]*>([^<]+)</g)].map(m => m[1].trim());
+    ddgSnippet = links.length > 0 ? links.slice(0, 10) : `NO result__url found — first 300 chars: ${html.slice(0, 300)}`;
+  } catch (e) {
+    ddgSnippet = `fetch error: ${e.message}`;
+  }
+
+  res.json({ keyword, domain, ddgResult, bingResult, ddgTopLinks: ddgSnippet });
+});
 
 app.listen(PORT, () => {
   console.log(`SEO service listening on ${PORT}`);
